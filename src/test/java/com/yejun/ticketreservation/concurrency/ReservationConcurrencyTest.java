@@ -1,193 +1,68 @@
 package com.yejun.ticketreservation.concurrency;
 
-import com.yejun.ticketreservation.domain.Event;
-import com.yejun.ticketreservation.domain.Ticket;
-import com.yejun.ticketreservation.domain.TicketType;
-import com.yejun.ticketreservation.domain.User;
+import com.yejun.ticketreservation.domain.Role;
 import com.yejun.ticketreservation.dto.ReservationCreateRequestDto;
-import com.yejun.ticketreservation.dto.ReservationItemRequestDto;
-import com.yejun.ticketreservation.exception.TicketNotFoundException;
-import com.yejun.ticketreservation.repository.EventRepository;
-import com.yejun.ticketreservation.repository.ReservationRepository;
-import com.yejun.ticketreservation.repository.TicketRepository;
-import com.yejun.ticketreservation.repository.UserRepository;
-import com.yejun.ticketreservation.service.ReservationService;
-import org.junit.jupiter.api.BeforeEach;
+import com.yejun.ticketreservation.support.SecurityIntegrationTestSupport;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
-import org.springframework.security.crypto.password.PasswordEncoder;
-import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import java.math.BigDecimal;
-import java.time.LocalDateTime;
 import java.util.List;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@SpringBootTest
-public class ReservationConcurrencyTest {
-
-    @Autowired
-    private UserRepository userRepository;
-
-    @Autowired
-    private EventRepository eventRepository;
-
-    @Autowired
-    private TicketRepository ticketRepository;
-
-    @Autowired
-    private ReservationRepository reservationRepository;
-
-    @Autowired
-    private ReservationService reservationService;
-
-    @Autowired
-    private PlatformTransactionManager transactionManager;
-
-    @Autowired PasswordEncoder passwordEncoder;
-
-    private TransactionTemplate transactionTemplate;
-
-    private Long userAId;
-    private Long userBId;
-    private Long eventId;
-    private Long ticketId;
-
-    @BeforeEach
-    void setUp(){
-
-        transactionTemplate = new TransactionTemplate(transactionManager);
-
-        String unique = String.valueOf(System.nanoTime());
-
-        User userA = User.createUser(
-                "User A",
-                "usera" + unique + "@test.com",
-                passwordEncoder.encode("TestPassword123!")
-        );
-
-        User userB = User.createUser(
-                "User B",
-                "userb" + unique + "@test.com",
-                passwordEncoder.encode("TestPassword123!")
-        );
-
-        userA = userRepository.save(userA);
-        userB = userRepository.save(userB);
-
-        userAId = userA.getId();
-        userBId = userB.getId();
-
-        Event event = Event.createEvent("Concurrency Test", " Test Venue", LocalDateTime.now().plusDays(1));
-
-        event = eventRepository.save(event);
-
-        eventId = event.getId();
-
-
-        Ticket ticket = Ticket.createTicket(event, TicketType.GENERAL, BigDecimal.valueOf(100), 1);
-
-        ticket = ticketRepository.save(ticket);
-
-        ticketId = ticket.getId();
-
-    }
-
+@ActiveProfiles("test")
+class ReservationConcurrencyTest extends SecurityIntegrationTestSupport {
     @Test
     void reservationOverSellingTest() throws Exception {
-
-        ReservationItemRequestDto itemA = new ReservationItemRequestDto();
-        itemA.setTicketId(ticketId);
-        itemA.setQuantity(1);
-
-        ReservationCreateRequestDto reservationA = new ReservationCreateRequestDto();
-        reservationA.setEventId(eventId);
-        reservationA.setItems(List.of(itemA));
-
-        ReservationItemRequestDto itemB = new ReservationItemRequestDto();
-        itemB.setTicketId(ticketId);
-        itemB.setQuantity(1);
-
-        ReservationCreateRequestDto reservationB = new ReservationCreateRequestDto();
-        reservationB.setEventId(eventId);
-        reservationB.setItems(List.of(itemB));
-
-        ExecutorService executor = Executors.newFixedThreadPool(2);
-
+        long userA = createUser(Role.USER).getId();
+        long userB = createUser(Role.USER).getId();
+        EventFixture event = createEvent(1);
         CountDownLatch latch = new CountDownLatch(2);
-
-        AtomicInteger successCount = new AtomicInteger(0);
-
-        Future<?> a = executor.submit(() -> {
-            createReservation(userAId, reservationA, latch);
-            successCount.incrementAndGet();
-        });
-
-        Future<?> b = executor.submit(() -> {
-            createReservation(userBId, reservationB, latch);
-            successCount.incrementAndGet();
-        });
-
-        int conflictCount = 0;
-
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        int successes = 0;
+        int conflicts = 0;
         try {
-            a.get();
-        } catch (ExecutionException e) {
-            assertThat(e.getCause()).isInstanceOf(ObjectOptimisticLockingFailureException.class);
-            conflictCount++;
+            Future<?> a = executor.submit(() -> reserve(userA, event, latch));
+            Future<?> b = executor.submit(() -> reserve(userB, event, latch));
+            for (Future<?> future : List.of(a, b)) {
+                try {
+                    future.get(25, TimeUnit.SECONDS);
+                    successes++;
+                } catch (ExecutionException e) {
+                    assertThat(e.getCause()).isInstanceOf(ObjectOptimisticLockingFailureException.class);
+                    conflicts++;
+                }
+            }
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(25, TimeUnit.SECONDS)).isTrue();
         }
-
-        try {
-            b.get();
-        } catch (ExecutionException e) {
-            assertThat(e.getCause()).isInstanceOf(ObjectOptimisticLockingFailureException.class);
-            conflictCount++;
-        }
-
-        executor.shutdown();
-
-        Ticket updatedTicket = ticketRepository.findById(ticketId).orElseThrow(() -> new TicketNotFoundException("Ticket not found: " + ticketId));
-
-        int savedReservationCount = 0;
-
-        if (reservationRepository.existsByUserId(userAId)) {
-            savedReservationCount++;
-        }
-
-        if (reservationRepository.existsByUserId(userBId)) {
-            savedReservationCount++;
-        }
-
-        assertThat(successCount.get()).isEqualTo(1);
-        assertThat(conflictCount).isEqualTo(1);
-        assertThat(updatedTicket.getRemainingQuantity()).isEqualTo(0);
-        assertThat(updatedTicket.getVersion()).isEqualTo(1L);
-        assertThat(savedReservationCount).isEqualTo(1);
-
+        assertThat(successes).isEqualTo(1);
+        assertThat(conflicts).isEqualTo(1);
+        assertThat(remaining(event)).isZero();
+        assertThat(ticketRepository.findById(event.ticketId()).orElseThrow().getVersion()).isEqualTo(1L);
+        assertThat(reservationCount(userA) + reservationCount(userB)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from reservation where event_id = ? and status = 'CONFIRMED'", Long.class, event.eventId())).isEqualTo(1L);
+        assertThat(jdbc.queryForObject("select count(*) from reservation_item where ticket_id = ?", Long.class, event.ticketId())).isEqualTo(1L);
     }
 
-    private void createReservation(Long userId, ReservationCreateRequestDto request, CountDownLatch latch){
-
-        transactionTemplate.executeWithoutResult(status -> {
-
-            Ticket ticket = ticketRepository.findById(ticketId).orElseThrow(() -> new TicketNotFoundException("Ticket not found: " + ticketId));
-
+    private void reserve(long userId, EventFixture event, CountDownLatch latch) {
+        TransactionTemplate tx = new TransactionTemplate(transactionManager);
+        tx.setTimeout(20);
+        ReservationCreateRequestDto request = reservationRequest(event);
+        tx.executeWithoutResult(status -> {
+            ticketRepository.findById(event.ticketId()).orElseThrow();
             latch.countDown();
-
             try {
-                latch.await();
+                if (!latch.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Both requests did not reach the barrier");
             } catch (InterruptedException e) {
-                throw new RuntimeException(e);
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
             }
-
             reservationService.createReservation(userId, request);
         });
     }
-
 }

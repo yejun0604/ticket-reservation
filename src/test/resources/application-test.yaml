@@ -1,0 +1,9 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5433/reserveflow_test
+    username: ticket_app
+    password: reserveflow_test_password
+
+app:
+  jwt:
+    secret: ${TEST_JWT_SECRET:VGhpcy1pcy1hLXRlc3Qta2V5LWZvci1yZXNlcnZlZmxvdw==}

@@ -16,6 +16,7 @@ import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.test.context.ActiveProfiles;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -26,6 +27,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest
+@ActiveProfiles("test")
 class ReservationPaginationPerformanceTest {
 
     @Autowired ReservationService reservationService;
@@ -48,7 +50,7 @@ class ReservationPaginationPerformanceTest {
 
         List<Long> expectedReservationIds = new ArrayList<>();
 
-        for (int i = 0; i < 20; i++) {
+        for (int i = 0; i < 101; i++) {
 
             Event event = eventRepository.save(Event.createEvent(
                     "Pagination Test Event " + i,
@@ -89,41 +91,41 @@ class ReservationPaginationPerformanceTest {
                 .getStatistics();
 
         statistics.setStatisticsEnabled(true);
-        statistics.clear();
+        List<Long> descending = expectedReservationIds.reversed();
 
-        Page<ReservationSummaryResponseDto> page =
-                reservationService.getReservations(
-                        user.getId(),
-                        PageRequest.of(
-                                0,
-                                20,
-                                Sort.by("id").descending()
-                        )
-                );
+        for (int pageNumber : List.of(0, 2, 5)) {
+            entityManager.clear();
+            statistics.clear();
 
-        long queryCount = statistics.getPrepareStatementCount();
+            Page<ReservationSummaryResponseDto> page =
+                    reservationService.getReservations(
+                            user.getId(),
+                            PageRequest.of(
+                                    pageNumber, 20,
+                                    Sort.by("id").descending()
+                            )
+                    );
 
-        assertThat(page.getNumberOfElements()).isEqualTo(20);
+            long queryCount = statistics.getPrepareStatementCount();
 
-        assertThat(page.getTotalElements())
-                .isEqualTo(20);
+            int from = pageNumber * 20;
+            int to = Math.min(from + 20, descending.size());
 
-        assertThat(page.getContent())
-                .extracting(ReservationSummaryResponseDto::getReservationId)
-                .containsExactlyInAnyOrderElementsOf(expectedReservationIds);
+            assertThat(page.getNumberOfElements())
+                    .isEqualTo(to - from);
 
-        assertThat(queryCount).isLessThanOrEqualTo(5L);
+            assertThat(page.getTotalElements())
+                    .isEqualTo(101);
 
-        System.out.println(
-                "Returned reservations: " + page.getNumberOfElements()
-        );
+            assertThat(page.getTotalPages())
+                    .isEqualTo(6);
 
-        System.out.println(
-                "Total reservations: " + page.getTotalElements()
-        );
+            assertThat(page.getContent())
+                    .extracting(ReservationSummaryResponseDto::getReservationId)
+                    .containsExactlyElementsOf(descending.subList(from, to));
 
-        System.out.println(
-                "Executed SQL statements: " + queryCount
-        );
+            assertThat(queryCount)
+                    .isLessThanOrEqualTo(5L);
+        }
     }
 }
